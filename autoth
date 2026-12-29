@@ -436,13 +436,13 @@ local function RunLoop()
 			currentAttemptedItem = nil
 			task.wait(0.1)
 
-			-- 3) Teleport to Path 5 -> fire place prompt -> wait 0.2s
+			-- 3) Teleport to Path 5 (+2 studs up) -> fire place prompt -> wait 0.2s
 			local truck, bodyFolder, part5, placePrompt = GetTruckContainers()
 			if not (part5 and part5:IsA("BasePart")) then
 				warn("[SRT] Path 5 missing.")
 				return
 			end
-			if not TeleportToCFrame(part5.CFrame, 0.05) then return end
+			if not TeleportToCFrame(part5.CFrame * CFrame.new(0, 2, 0), 0.05) then return end
 
 			if placePrompt and placePrompt:IsA("ProximityPrompt") then
 				ForceFirePrompt(placePrompt, 2)
