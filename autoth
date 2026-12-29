@@ -1,494 +1,286 @@
-local Players = cloneref and cloneref(game:GetService("Players")) or game:GetService("Players")
-local UserInputService = cloneref and cloneref(game:GetService("UserInputService")) or game:GetService("UserInputService")
-local RunService = cloneref and cloneref(game:GetService("RunService")) or game:GetService("RunService")
-local ReplicatedStorage = cloneref and cloneref(game:GetService("ReplicatedStorage")) or game:GetService("ReplicatedStorage")
-local LocalPlayer = Players.LocalPlayer
+-- StarterPlayer/StarterPlayerScripts/WalkTeleportHopAntiRagdoll.client.lua
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local START_CF = CFrame.new(-1566, 258, -1182)
-local FINAL_CF = CFrame.new(-1567, 258, -1174)
+local player = Players.LocalPlayer
 
-local TARGET_ITEMS = {
-	counter = true,
-	fridge = true,
-	largecouch = true,
-	microwave = true,
-	oven = true,
-	stove = true,
-	table = true,
-	tv = true,
-	washingmachine = true,
-}
+-- Walk-teleport settings (repeats continuously while moving)
+local FORWARD_STEP = 1.2       -- studs forward when walking forward
+local BACKWARD_STEP = 0.6      -- studs backward when walking backward
+local SIDE_STEP = 0.9          -- studs left/right when strafing
+local TELEPORT_INTERVAL = 0.45 -- seconds between slow walk-teleports
+local MOVE_THRESHOLD = 0.15    -- ignore tiny analog drift
 
-local running = false
-local isTeleporting = false
-local activeRunId = 0
-local lockConn, alertConn, inputConn, charAddedConn, savedMoveState
-local unstealableInstances = {}
-local currentAttemptedItem = nil
-local lockedTruck = nil
+-- Client-side visual grounding (hides your own jump bounce on your screen)
+local HIDE_OWN_JUMP_LOCALLY = true
+local CAMERA_SMOOTHNESS = 18
 
-local function NormalizeName(str)
-	if type(str) ~= "string" then return "" end
-	return string.lower(string.gsub(str, "[%s_%-]", ""))
+-- Remote settings
+local FIRE_INTERVAL = 0.1
+local DAMAGE_VALUE = 9.9999999999999992e-25
+local DEBUG_FIRE_LOG = false
+
+local activeTokens = {}
+local cachedRemote: RemoteEvent? = nil
+
+local function findDamageEvent(character: Model): RemoteEvent?
+	if cachedRemote and cachedRemote.Parent then
+		return cachedRemote
+	end
+
+	local folder = character:FindFirstChild("FallDamageRagdoll")
+	if folder then
+		local remote = folder:FindFirstChild("Damage")
+		if remote and remote:IsA("RemoteEvent") then
+			cachedRemote = remote
+			return remote
+		end
+	end
+
+	for _, container in ipairs({ character, ReplicatedStorage, Workspace }) do
+		local foundFolder = container:FindFirstChild("FallDamageRagdoll", true)
+		if foundFolder then
+			local remote = foundFolder:FindFirstChild("Damage", true)
+			if remote and remote:IsA("RemoteEvent") then
+				cachedRemote = remote
+				return remote
+			end
+		end
+	end
+
+	return nil
 end
 
-local function GetTargetKey(str)
-	local key = NormalizeName(str)
-	if key == "" then return nil end
-	if TARGET_ITEMS[key] then return key end
-	for targetKey in pairs(TARGET_ITEMS) do
-		if string.find(key, targetKey, 1, true) then
-			return targetKey
+local function getDirectionalStep(character: Model, root: BasePart, moveDir: Vector3): Vector3
+	local flatMove = Vector3.new(moveDir.X, 0, moveDir.Z)
+	if flatMove.Magnitude < MOVE_THRESHOLD then
+		return Vector3.zero
+	end
+	flatMove = flatMove.Unit
+
+	local look = root.CFrame.LookVector
+	local flatLook = Vector3.new(look.X, 0, look.Z)
+	if flatLook.Magnitude < 1e-4 then
+		return flatMove * SIDE_STEP
+	end
+	flatLook = flatLook.Unit
+
+	local forwardDot = flatMove:Dot(flatLook)
+	local dist: number
+	if forwardDot >= 0.35 then
+		dist = FORWARD_STEP
+	elseif forwardDot <= -0.35 then
+		dist = BACKWARD_STEP
+	else
+		dist = SIDE_STEP
+	end
+
+	local desiredOffset = flatMove * dist
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { character }
+
+	local hit = Workspace:Raycast(root.Position, desiredOffset, params)
+	if hit then
+		local safeDist = math.max(0, hit.Distance - 1.2)
+		return flatMove * safeDist
+	end
+
+	return desiredOffset
+end
+
+local function standUpStraight(character: Model, humanoid: Humanoid, root: BasePart)
+	if humanoid.Health <= 0 then
+		return
+	end
+
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+	humanoid.PlatformStand = false
+
+	local state = humanoid:GetState()
+	if state == Enum.HumanoidStateType.Physics or state == Enum.HumanoidStateType.Ragdoll then
+		humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+	end
+
+	for _, desc in ipairs(character:GetDescendants()) do
+		if desc:IsA("BallSocketConstraint") then
+			desc:Destroy()
+		elseif desc:IsA("Motor6D") and not desc.Enabled then
+			desc.Enabled = true
+		end
+	end
+
+	local pos = root.Position
+	local _, yaw, _ = root.CFrame:ToEulerAnglesYXZ()
+	root.CFrame = CFrame.new(pos) * CFrame.Angles(0, yaw, 0)
+	root.AssemblyAngularVelocity = Vector3.zero
+end
+
+local function isGrounded(humanoid: Humanoid): boolean
+	local state = humanoid:GetState()
+	return humanoid.FloorMaterial ~= Enum.Material.Air
+		and state ~= Enum.HumanoidStateType.Freefall
+		and state ~= Enum.HumanoidStateType.Jumping
+end
+
+local function getRootJoint(character: Model, root: BasePart): Motor6D?
+	local joint = root:FindFirstChild("RootJoint")
+	if joint and joint:IsA("Motor6D") then
+		return joint
+	end
+	for _, desc in ipairs(character:GetDescendants()) do
+		if desc:IsA("Motor6D") and desc.Name == "RootJoint" then
+			return desc
 		end
 	end
 	return nil
 end
 
-local function ClearMovementLock()
-	if lockConn then lockConn:Disconnect(); lockConn = nil end
-	local char = LocalPlayer.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	local hrp = char and char:FindFirstChild("HumanoidRootPart")
-	if hrp then
-		pcall(function()
-			hrp.AssemblyLinearVelocity = Vector3.zero
-			hrp.AssemblyAngularVelocity = Vector3.zero
-		end)
-	end
-	if hum and savedMoveState then
-		pcall(function()
-			hum.WalkSpeed = savedMoveState.WalkSpeed
-			if hum.UseJumpPower then hum.JumpPower = savedMoveState.JumpPower else hum.JumpHeight = savedMoveState.JumpHeight end
-		end)
-	end
-	savedMoveState = nil
-end
+local function setupCharacter(character: Model)
+	cachedRemote = nil
+	local token = {}
+	activeTokens[player] = token
 
-local function EnableMovementLock()
-	ClearMovementLock()
-	local char = LocalPlayer.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	local hrp = char and char:FindFirstChild("HumanoidRootPart")
-	if not (hum and hrp) then return end
-	savedMoveState = {
-		WalkSpeed = hum.WalkSpeed,
-		JumpPower = hum.JumpPower,
-		JumpHeight = hum.JumpHeight,
-		UseJumpPower = hum.UseJumpPower,
-	}
-	hum.WalkSpeed = 0
-	if hum.UseJumpPower then hum.JumpPower = 0 else hum.JumpHeight = 0 end
-	lockConn = RunService.Stepped:Connect(function()
-		if not running then return end
-		local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-		if root then
-			root.AssemblyLinearVelocity = Vector3.zero
-			root.AssemblyAngularVelocity = Vector3.zero
-		end
-	end)
-end
-
-local function GetPromptPart(prompt)
-	local parent = prompt.Parent
-	if parent and parent:IsA("Attachment") then parent = parent.Parent end
-	return (parent and parent:IsA("BasePart")) and parent or nil
-end
-
-local function ForceFirePrompt(prompt, retries)
-	if not (prompt and prompt:IsA("ProximityPrompt")) or typeof(fireproximityprompt) ~= "function" then
-		return false
-	end
-
-	local attempts = retries or 2
-	local firedAny = false
-
-	for i = 1, attempts do
-		if not running or not prompt.Parent then break end
-		pcall(function()
-			prompt.Enabled = true
-			prompt.HoldDuration = 0
-			prompt.RequiresLineOfSight = false
-			if prompt.MaxActivationDistance < 80 then
-				prompt.MaxActivationDistance = 80
-			end
-		end)
-		local ok = pcall(fireproximityprompt, prompt)
-		if ok then firedAny = true end
-		if i < attempts then
-			task.wait(0.05)
-		end
-	end
-
-	return firedAny
-end
-
-local function FindNearestPrompt(rootContainer, maxDist)
-	local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-	if not root or not rootContainer then return nil end
-	local nearest, shortest = nil, maxDist or 55
-	for _, obj in ipairs(rootContainer:GetDescendants()) do
-		if obj:IsA("ProximityPrompt") and obj.Enabled then
-			local part = GetPromptPart(obj)
-			if part then
-				local dist = (root.Position - part.Position).Magnitude
-				if dist < shortest then
-					nearest = obj
-					shortest = dist
-				end
-			end
-		end
-	end
-	return nearest
-end
-
-local function GetInstanceCFrame(inst)
-	if not inst then return nil end
-	if inst:IsA("BasePart") then return inst.CFrame end
-	if inst:IsA("Model") and inst.PrimaryPart then return inst.PrimaryPart.CFrame end
-	local part = inst:FindFirstChildWhichIsA("BasePart", true)
-	return part and part.CFrame or nil
-end
-
-local function TeleportToCFrame(targetCF, waitAfter)
-	if not running or typeof(targetCF) ~= "CFrame" then return false end
-	activeRunId += 1
-	local runId = activeRunId
-	isTeleporting = true
-
-	if type(getgenv().FastTP) == "function" then
-		pcall(getgenv().FastTP, targetCF)
-		isTeleporting = false
-		EnableMovementLock()
-		if waitAfter and waitAfter > 0 then task.wait(waitAfter) end
-		return running and runId == activeRunId
-	end
-
-	local char = LocalPlayer.Character
-	local hrp = char and char:FindFirstChild("HumanoidRootPart")
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if not (hrp and hum) then
-		isTeleporting = false
-		return false
-	end
-
-	getgenv().SwimMethod = true
-	pcall(function()
-		hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
-		hum:ChangeState(Enum.HumanoidStateType.FallingDown)
-	end)
-
-	local start = os.clock()
-	repeat
-		task.wait(0.03)
-	until not running or runId ~= activeRunId or LocalPlayer:GetAttribute("LastACPos") == nil or (os.clock() - start) > 1.2
-
-	if running and runId == activeRunId and hrp.Parent then
-		hrp.CFrame = targetCF
-		hrp.AssemblyLinearVelocity = Vector3.zero
-		hrp.AssemblyAngularVelocity = Vector3.zero
-		EnableMovementLock()
-		task.wait(0.04)
-	end
-
-	pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
-	getgenv().SwimMethod = false
-	isTeleporting = false
-
-	if running and runId == activeRunId and waitAfter and waitAfter > 0 then
-		task.wait(waitAfter)
-	end
-	return running and runId == activeRunId
-end
-
-local function HasTruckKeys()
-	for _, container in ipairs({ LocalPlayer:FindFirstChildOfClass("Backpack"), LocalPlayer.Character }) do
-		if container then
-			for _, item in ipairs(container:GetChildren()) do
-				local n = NormalizeName(item.Name)
-				if item:IsA("Tool") and string.find(n, "key", 1, true) and (
-					string.find(n, "truck", 1, true) or string.find(n, "car", 1, true)
-					or string.find(n, "ford", 1, true) or string.find(n, "150", 1, true)
-					or string.find(n, "ignition", 1, true) or n == "key" or n == "keys"
-				) then
-					return true
-				end
-				local itemType = item:GetAttribute("Type") or item:GetAttribute("ItemType")
-				if type(itemType) == "string" and string.find(string.lower(itemType), "key", 1, true) then
-					return true
-				end
-			end
-		end
-	end
-	return false
-end
-
-local function MatchesPlayerIdentity(val)
-	if val == nil then return false end
-	local s = string.lower(tostring(val))
-	local name = string.lower(LocalPlayer.Name)
-	local display = string.lower(LocalPlayer.DisplayName)
-	local userId = tostring(LocalPlayer.UserId)
-	return s == userId or s == name or s == display
-		or string.find(s, name, 1, true) ~= nil
-		or string.find(s, userId, 1, true) ~= nil
-end
-
-local function ScoreOwnedTruck(truck)
-	local score = MatchesPlayerIdentity(string.lower(truck.Name)) and 100 or 0
-	for _, attrName in ipairs({ "Owner", "OwnerId", "OwnerUserId", "Player", "Driver", "UserId" }) do
-		if MatchesPlayerIdentity(truck:GetAttribute(attrName)) then score += 120 end
-	end
-	for _, desc in ipairs(truck:GetDescendants()) do
-		if desc:IsA("ObjectValue") and desc.Value == LocalPlayer then
-			score += 120
-		elseif (desc:IsA("IntValue") or desc:IsA("NumberValue") or desc:IsA("StringValue")) then
-			local dName = string.lower(desc.Name)
-			if (string.find(dName, "owner", 1, true) or string.find(dName, "user", 1, true) or string.find(dName, "player", 1, true))
-				and MatchesPlayerIdentity(desc.Value) then
-				score += 120
-			end
-		elseif (desc:IsA("VehicleSeat") or desc:IsA("Seat")) and desc.Occupant and desc.Occupant.Parent == LocalPlayer.Character then
-			score += 80
-		end
-	end
-	return score
-end
-
-local function ExtractTruckParts(truck)
-	if not truck or not truck.Parent then return nil, nil, nil end
-	local body = truck:FindFirstChild("Body")
-	local placeZone = body and body:FindFirstChild("PlaceZone")
-	local placePrompt = placeZone and placeZone:FindFirstChild("Prompt")
-	local actualBody = body and body:FindFirstChild("Actual Body")
-	local part5 = actualBody and actualBody:FindFirstChild("5")
-	return body, part5, placePrompt
-end
-
-local function GetTruckContainers()
-	local workTrucks = workspace:FindFirstChild("WorkTrucks")
-	if not workTrucks then return nil, nil, nil, nil end
-
-	if lockedTruck and lockedTruck.Parent == workTrucks then
-		local body, part5, placePrompt = ExtractTruckParts(lockedTruck)
-		if body and part5 then return lockedTruck, body, part5, placePrompt end
-		lockedTruck = nil
-	end
-
-	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-	local bestTruck, bestBody, bestPart5, bestPrompt = nil, nil, nil, nil
-	local bestScore, bestDist = -math.huge, math.huge
-
-	for _, truck in ipairs(workTrucks:GetChildren()) do
-		local body, part5, placePrompt = ExtractTruckParts(truck)
-		if body and part5 and part5:IsA("BasePart") then
-			local score = ScoreOwnedTruck(truck) + (truck.Name == "1993 Ford F-150" and 5 or 0)
-			local dist = hrp and (hrp.Position - part5.Position).Magnitude or math.huge
-			if score > bestScore or (score == bestScore and dist < bestDist) then
-				bestScore, bestDist = score, dist
-				bestTruck, bestBody, bestPart5, bestPrompt = truck, body, part5, placePrompt
-			end
-		end
-	end
-
-	if bestTruck and bestScore >= 80 then lockedTruck = bestTruck end
-	return bestTruck, bestBody, bestPart5, bestPrompt
-end
-
-local function FindPlacedItemInContainer(container, targetKey)
-	if not container then return nil end
-	local exactMatch, exactFallback, fuzzyMatch, fuzzyFallback, anyMatch, anyFallback
-
-	for _, desc in ipairs(container:GetDescendants()) do
-		if desc.Name == "Actual Body" or desc.Name == "PlaceZone" then
-			continue
-		end
-		local norm = NormalizeName(desc.Name)
-		local key = GetTargetKey(desc.Name)
-		if key then
-			local cf = GetInstanceCFrame(desc)
-			if cf then
-				local prompt = desc:FindFirstChildWhichIsA("ProximityPrompt", true)
-				local entry = { instance = desc, cf = cf, prompt = prompt, name = desc.Name }
-				if targetKey and norm == targetKey then
-					if prompt then exactMatch = exactMatch or entry else exactFallback = exactFallback or entry end
-				elseif targetKey and string.find(norm, targetKey, 1, true) then
-					if prompt then fuzzyMatch = fuzzyMatch or entry else fuzzyFallback = fuzzyFallback or entry end
-				else
-					if prompt then anyMatch = anyMatch or entry else anyFallback = anyFallback or entry end
-				end
-			end
-		end
-	end
-
-	return exactMatch or exactFallback or fuzzyMatch or fuzzyFallback or anyMatch or anyFallback
-end
-
-local function WaitForPlacedItemInTruck(truck, targetKey, timeout)
-	local deadline = os.clock() + (timeout or 1.6)
-	repeat
-		local currentTruck, bodyFolder = GetTruckContainers()
-		local targetTruck = (truck and truck.Parent) and truck or currentTruck
-		local match = FindPlacedItemInContainer(bodyFolder, targetKey)
-			or (targetTruck and FindPlacedItemInContainer(targetTruck, targetKey))
-		if match then return match end
-		task.wait(0.1)
-	until not running or os.clock() >= deadline
-
-	local currentTruck, bodyFolder = GetTruckContainers()
-	local targetTruck = (truck and truck.Parent) and truck or currentTruck
-	return FindPlacedItemInContainer(bodyFolder, targetKey)
-		or (targetTruck and FindPlacedItemInContainer(targetTruck, targetKey))
-end
-
-local function StopScript()
-	running = false
-	isTeleporting = false
-	activeRunId += 1
-	currentAttemptedItem = nil
-	getgenv().SwimMethod = false
-	ClearMovementLock()
-	if alertConn then alertConn:Disconnect(); alertConn = nil end
-	if inputConn then inputConn:Disconnect(); inputConn = nil end
-	if charAddedConn then charAddedConn:Disconnect(); charAddedConn = nil end
-end
-
-local function ConnectAlerts()
-	if alertConn then alertConn:Disconnect(); alertConn = nil end
-	local serverEvent = ReplicatedStorage:FindFirstChild("server") or ReplicatedStorage:WaitForChild("server", 5)
-	local signal = serverEvent and serverEvent:FindFirstChild("OnClientEvent")
-	if signal and typeof(signal) == "RBXScriptSignal" then
-		alertConn = signal:Connect(function(channel, message)
-			if channel == "alert" and message == "This is not stealable!!!" then
-				if currentAttemptedItem then
-					unstealableInstances[currentAttemptedItem] = os.clock() + 45
-				end
-				activeRunId += 1
-			end
-		end)
-	end
-end
-
-local function RunLoop()
-	ConnectAlerts()
-	inputConn = UserInputService.InputBegan:Connect(function(input, gp)
-		if not gp and input.KeyCode == Enum.KeyCode.P then StopScript() end
-	end)
-
-	-- 1) First coordinate -> fire prompt -> check truck keys in inventory
-	if not TeleportToCFrame(START_CF, 0.05) then return end
-	local startPrompt = FindNearestPrompt(workspace, 55)
-	if startPrompt then ForceFirePrompt(startPrompt, 2) end
-
-	local keyDeadline = os.clock() + 8
-	repeat
-		if HasTruckKeys() then break end
-		task.wait(0.1)
-	until not running or os.clock() >= keyDeadline
-	if not HasTruckKeys() then
-		warn("[SRT] No truck keys in inventory.")
-		StopScript()
+	local humanoid = character:WaitForChild("Humanoid", 10) :: Humanoid?
+	local root = character:WaitForChild("HumanoidRootPart", 10) :: BasePart?
+	if not humanoid or not root then
 		return
 	end
 
-	while running do
-		local ok, err = pcall(function()
-			-- 2) Teleport to a random item in Stealable -> fire prompt
-			local stealable = workspace:FindFirstChild("Stealable")
-			if not stealable or #stealable:GetChildren() == 0 then
-				warn("[SRT] Stealable folder missing or empty; stopping.")
-				StopScript()
-				return
-			end
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
 
-			local now = os.clock()
-			local candidates = {}
-			for _, item in ipairs(stealable:GetChildren()) do
-				local exp = unstealableInstances[item]
-				if not (exp and exp > now) then
-					local part = GetInstanceCFrame(item) and (
-						item:IsA("BasePart") and item
-						or (item:IsA("Model") and (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart", true)))
-						or item:FindFirstChildWhichIsA("BasePart", true)
-					)
-					if part then table.insert(candidates, { item = item, part = part }) end
-				end
-			end
-			if #candidates == 0 then
-				warn("[SRT] No available items in Stealable; stopping.")
-				StopScript()
-				return
-			end
+	local rootJoint = getRootJoint(character, root)
+	local baseRootC0 = if rootJoint then rootJoint.C0 else CFrame.identity
+	local groundAnchorY: number? = nil
+	local visualDropOffset = 0
 
-			local picked = candidates[math.random(1, #candidates)]
-			local cycleKey = GetTargetKey(picked.item.Name)
-			currentAttemptedItem = picked.item
+	local waitingForLanding = false
+	local jumpQueued = false
 
-			if not TeleportToCFrame(picked.part.CFrame, 0.05) then
-				currentAttemptedItem = nil
-				return
-			end
-
-			local itemPrompt = picked.item:FindFirstChildWhichIsA("ProximityPrompt", true)
-				or FindNearestPrompt(picked.item, 35)
-			if itemPrompt then
-				ForceFirePrompt(itemPrompt, 2)
-			end
-			currentAttemptedItem = nil
-			task.wait(0.1)
-
-			-- 3) Teleport to Path 5 (+2 studs up) -> fire place prompt -> wait 0.2s
-			local truck, bodyFolder, part5, placePrompt = GetTruckContainers()
-			if not (part5 and part5:IsA("BasePart")) then
-				warn("[SRT] Path 5 missing.")
-				return
-			end
-			if not TeleportToCFrame(part5.CFrame * CFrame.new(0, 2, 0), 0.05) then return end
-
-			if placePrompt and placePrompt:IsA("ProximityPrompt") then
-				ForceFirePrompt(placePrompt, 2)
-			else
-				local fallback = FindNearestPrompt(part5.Parent or bodyFolder, 60)
-				if fallback then ForceFirePrompt(fallback, 2) end
-			end
-
-			task.wait(0.2)
-			if not running then return end
-
-			-- 4) Teleport to the item inside Body -> fire prompt again
-			local bodyMatch = WaitForPlacedItemInTruck(truck, cycleKey, 1.6)
-			if bodyMatch then
-				if not TeleportToCFrame(bodyMatch.cf, 0.05) then return end
-				local matchPrompt = bodyMatch.prompt
-					or bodyMatch.instance:FindFirstChildWhichIsA("ProximityPrompt", true)
-					or (bodyMatch.instance.Parent and bodyMatch.instance.Parent:FindFirstChildWhichIsA("ProximityPrompt", true))
-					or FindNearestPrompt(bodyMatch.instance, 35)
-				if matchPrompt then
-					ForceFirePrompt(matchPrompt, 2)
-				else
-					warn("[SRT] Body match found (" .. bodyMatch.name .. ") without a prompt.")
-				end
-				task.wait(0.1)
-			else
-				warn("[SRT] Placed item not found in Body; continuing to final step.")
-			end
-
-			-- 5) Teleport to final coordinates -> fire prompt TWICE -> repeat
-			if not TeleportToCFrame(FINAL_CF, 0.05) then return end
-			for i = 1, 2 do
-				if not running then return end
-				local finalPrompt = FindNearestPrompt(workspace, 55)
-				if finalPrompt then ForceFirePrompt(finalPrompt, 1) end
-				if i < 2 then task.wait(0.08) end
-			end
-		end)
-		if not ok then
-			warn("[SRT] Error:", err)
-			task.wait(0.2)
+	local function triggerJumpIfGrounded()
+		if humanoid.Health <= 0 or waitingForLanding then
+			return
+		end
+		if isGrounded(humanoid) then
+			groundAnchorY = root.Position.Y
+			waitingForLanding = true
+			humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+			humanoid.Jump = true
 		end
 	end
+
+	local stateConn = humanoid.StateChanged:Connect(function(_, newState)
+		if activeTokens[player] ~= token then
+			return
+		end
+		if newState == Enum.HumanoidStateType.Physics or newState == Enum.HumanoidStateType.Ragdoll then
+			standUpStraight(character, humanoid, root)
+		elseif newState == Enum.HumanoidStateType.Landed or newState == Enum.HumanoidStateType.Running then
+			waitingForLanding = false
+			groundAnchorY = root.Position.Y
+			if jumpQueued then
+				jumpQueued = false
+				triggerJumpIfGrounded()
+			end
+		end
+	end)
+
+	task.defer(function()
+		if activeTokens[player] == token then
+			groundAnchorY = root.Position.Y
+			triggerJumpIfGrounded()
+		end
+	end)
+
+	local fireElapsed = 0
+	local teleportElapsed = 0
+	local heartbeatConn
+
+	heartbeatConn = RunService.Heartbeat:Connect(function(dt: number)
+		if activeTokens[player] ~= token or not character.Parent or humanoid.Health <= 0 then
+			heartbeatConn:Disconnect()
+			stateConn:Disconnect()
+			if rootJoint then
+				rootJoint.C0 = baseRootC0
+			end
+			return
+		end
+
+		local state = humanoid:GetState()
+		if humanoid.PlatformStand or state == Enum.HumanoidStateType.Physics or state == Enum.HumanoidStateType.Ragdoll then
+			standUpStraight(character, humanoid, root)
+		end
+
+		-- Continuous slow walk-teleport while moving
+		teleportElapsed += dt
+		if teleportElapsed >= TELEPORT_INTERVAL then
+			teleportElapsed = 0
+			local offset = getDirectionalStep(character, root, humanoid.MoveDirection)
+			if offset.Magnitude > 0 then
+				root.CFrame = root.CFrame + offset
+				if groundAnchorY then
+					groundAnchorY = root.Position.Y
+				end
+			end
+		end
+
+		-- Normal jump cycle: wait until landing before jumping again
+		if not waitingForLanding and isGrounded(humanoid) then
+			triggerJumpIfGrounded()
+		else
+			jumpQueued = true
+		end
+
+		-- Client-side visual grounding: pull camera & RootJoint back toward ground anchor
+		if HIDE_OWN_JUMP_LOCALLY then
+			local targetDrop = 0
+			if groundAnchorY and root.Position.Y > groundAnchorY then
+				targetDrop = root.Position.Y - groundAnchorY
+			end
+
+			local alpha = math.clamp(dt * CAMERA_SMOOTHNESS, 0, 1)
+			visualDropOffset += (targetDrop - visualDropOffset) * alpha
+
+			-- Compensate camera vertical bounce
+			local camera = Workspace.CurrentCamera
+			if camera and visualDropOffset > 0.01 then
+				camera.CFrame = camera.CFrame - Vector3.new(0, visualDropOffset, 0)
+			end
+
+			-- Pull R6 RootJoint down on client so body looks less floaty
+			if rootJoint then
+				rootJoint.C0 = baseRootC0 * CFrame.new(0, -visualDropOffset, 0)
+			end
+		end
+
+		-- Remote fire cadence
+		fireElapsed += dt
+		if fireElapsed >= FIRE_INTERVAL then
+			fireElapsed -= FIRE_INTERVAL
+			local damageEvent = findDamageEvent(character)
+			if damageEvent then
+				damageEvent:FireServer(DAMAGE_VALUE)
+				damageEvent:FireServer(DAMAGE_VALUE)
+				if DEBUG_FIRE_LOG then
+					print("[WalkTeleportHop] Fired Damage ->", damageEvent:GetFullName())
+				end
+			elseif DEBUG_FIRE_LOG then
+				warn("[WalkTeleportHop] FallDamageRagdoll.Damage not found")
+			end
+		end
+	end)
 end
 
-if type(getgenv().SRT_StopLoop) == "function" then pcall(getgenv().SRT_StopLoop) end
-getgenv().SRT_StopLoop = StopScript
-running = true
-task.spawn(RunLoop)
+if player.Character then
+	task.spawn(setupCharacter, player.Character)
+end
+
+player.CharacterAdded:Connect(function(char)
+	task.spawn(setupCharacter, char)
+end)
